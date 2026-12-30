@@ -219,14 +219,20 @@ public class JarLoader {
             try {
                 if (!MAIN_KEY.equals(jaKey)) parseJar(jaKey, jar);
                 DexClassLoader loader = loaders.get(jaKey);
+                String simpleName = className(api);
                 Class<?> spiderClass = null;
                 try {
-                    if (loader != null) spiderClass = loader.loadClass("com.github.catvod.spider." + className(api));
+                    if (loader != null) spiderClass = loader.loadClass("com.github.catvod.spider." + simpleName);
                 } catch (Throwable ignored) {
                     // jar 里没有这个类，继续找内置
                 }
-                // 内置 spider（如 csp_Cms）：外置 jar 里找不到时回退到 App 自身 classloader
-                if (spiderClass == null) spiderClass = Class.forName("com.github.catvod.spider." + className(api));
+                // 内置直连 spider：外置 jar 里找不到时回退到 App 自身 classloader。
+                // 刻意不放在 com.github.catvod.spider 下 —— 那是外置 jar 的命名空间，
+                // parent-first 的 DexClassLoader 会被 App 里的同名类覆盖，害第三方 jar 加载失败。
+                if (spiderClass == null && ("DirectCms".equals(simpleName) || "Cms".equals(simpleName))) {
+                    spiderClass = Class.forName("com.github.tvbox.osc.cms.DirectCms");
+                }
+                if (spiderClass == null) throw new ClassNotFoundException("com.github.catvod.spider." + simpleName);
                 Spider spider = (Spider) spiderClass.newInstance();
                 spider.siteKey = key;
                 spider.initApi(new SpiderApi());

@@ -330,6 +330,11 @@ public class HomeActivity extends BaseActivity {
                     return;
                 }
                 if (absXml != null && absXml.sourceKey != null && loadingSourceKey != null && !loadingSourceKey.equals(absXml.sourceKey)) {
+                    // 结果属于上一次请求：数据丢掉，但这次的 loading 必须收掉，否则页面会一直转圈
+                    mHandler.removeCallbacks(homeSortTimeout);
+                    homeSortLoading = false;
+                    loadingSourceKey = null;
+                    showSuccess();
                     return;
                 }
                 SourceBean home = ApiConfig.get().getHomeSourceBean();
@@ -348,11 +353,29 @@ public class HomeActivity extends BaseActivity {
                 tvName.clearAnimation();
                 homeSortLoading = false;
                 loadingSourceKey = null;
+                mHandler.removeCallbacks(homeSortTimeout);
                 previousHomeName = null;
                 previousHomeSource = null;
             }
         });
     }
+
+    private static final long HOME_SORT_TIMEOUT = 35000L;
+
+    /**
+     * 首页 loading 的兜底：正常由 sortResult 回调关闭，一旦回调丢失（请求卡死 / 结果被丢弃 /
+     * 站点没有返回），这里强制收掉 loading，避免页面一直转圈只能按返回。
+     */
+    private final Runnable homeSortTimeout = new Runnable() {
+        @Override
+        public void run() {
+            if (!homeSortLoading && loadingSourceKey == null) return;
+            LOG.i("echo--homeSort-timeout--force showSuccess");
+            homeSortLoading = false;
+            loadingSourceKey = null;
+            showSuccess();
+        }
+    };
 
     private boolean dataInitOk = false;
     private boolean jarInitOk = false;
@@ -523,6 +546,8 @@ public class HomeActivity extends BaseActivity {
         if (!keepCurrentContent) {
             showLoading();
         }
+        mHandler.removeCallbacks(homeSortTimeout);
+        mHandler.postDelayed(homeSortTimeout, HOME_SORT_TIMEOUT);
         sourceViewModel.getSort(loadingSourceKey);
     }
 

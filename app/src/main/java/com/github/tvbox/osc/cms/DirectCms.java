@@ -1,4 +1,4 @@
-package com.github.catvod.spider;
+package com.github.tvbox.osc.cms;
 
 import android.content.Context;
 import android.text.TextUtils;
@@ -13,29 +13,43 @@ import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import okhttp3.Response;
 
 /**
  * 通用 CMS 直连 spider：直接对接 /api.php/provide/vod/ 这类采集接口，不需要外置 jar。
  *
+ * 注意：本类刻意放在 com.github.tvbox.osc.cms 而不是 com.github.catvod.spider。
+ * 后者是所有外置 spider jar 共用的命名空间，而 JarLoader 用的是 parent-first 的
+ * DexClassLoader —— App 里存在同名类会盖住 jar 里的类，导致第三方 jar 加载/解壳失败。
+ *
  * 两种配置写法都能用：
- * 1) 标准写法：{"key":"xxx","name":"xxx","type":3,"api":"csp_Cms","ext":"https://xxx/api.php/provide/vod/"}
+ * 1) 标准写法：{"key":"xxx","name":"xxx","type":3,"api":"csp_DirectCms","ext":"https://xxx/api.php/provide/vod/"}
  * 2) 简写（ApiConfig 会把 http(s) 开头的 api 路由到这里）：{"type":3,"api":"https://xxx/api.php/provide/vod/"}
  *
  * 返回结构统一为 TVBox 约定的 {"class":[...],"list":[...]}，由 App 现成的
  * AbsSortJson 解析，因此不需要改动任何 UI / ViewModel 代码。
  */
-public class Cms extends Spider {
+public class DirectCms extends Spider {
 
     private static final String AC_VIDEOLIST = "videolist";
     private static final String AC_DETAIL = "detail";
 
-    /** 分类表缓存时长，避免每次进首页都多打一次请求 */
+    /** 分类表缓存时长，避免每次进首页都重复打请求 */
     private static final long CLASS_TTL = 10 * 60 * 1000L;
+
+    /** 判断“分类下到底有没有内容”时采样的列表页数（每页约 20 条，并发抓取） */
+    private static final int PROBE_PAGES = 3;
 
     private String api = "";
     private String extend = "";
@@ -46,7 +60,7 @@ public class Cms extends Spider {
     private long classesTime;
 
     /** 由 ApiConfig 在路由时显式注入接口地址 */
-    public Cms api(String url) {
+    public DirectCms api(String url) {
         if (!TextUtils.isEmpty(url)) this.api = url.trim();
         return this;
     }
@@ -54,7 +68,7 @@ public class Cms extends Spider {
     @Override
     public void init(Context context, String extend) {
         this.extend = extend == null ? "" : extend;
-        // csp_Cms 写法：接口地址放在 ext 里
+        // csp_DirectCms 写法：接口地址放在 ext 里
         if (!isUrl(this.api) && isUrl(this.extend)) this.api = this.extend.trim();
     }
 
@@ -63,33 +77,59 @@ public class Cms extends Spider {
     @Override
     public String homeContent(boolean filter) {
         JSONObject root = new JSONObject();
+        ExecutorService pool = Executors.newFixedThreadPool(PROBE_PAGES + 1);
         try {
-            JSONArray latest = fetchList(null, "1", null, null);
-            JSONArray classArray = new JSONArray();
-            for (JSONObject one : categories(latest)) classArray.put(one);
-            root.put("class", classArray);
+            // 第一波并发：ac=list（class 全表 + 最新列表）和采样页同时发起，别串行等
+            Future<String> homeFuture = pool.submit(new Callable<String>() {
+                @Override
+                public String call() throws Exception {
+                    return request("list", null, null, null, null, null);
+                }
+            });
+            List<Future<JSONArray>> pages = submitPages(pool);
+            Probe probe = new Probe();
+            JSONObject obj = null;
+            try {
+                obj = parseObject(homeFuture.get(10, TimeUnit.SECONDS));
+            } catch (Throwable ignored) {
+            }
+            collectProbe(pages, probe);
+            JSONArray classArray = obj == null ? null : obj.optJSONArray("class");
+            JSONArray latest = obj == null ? null : obj.optJSONArray("list");
+            if (latest == null || latest.length() == 0) latest = fetchList(null, "1", null, null);
+            JSONArray cls = new JSONArray();
+            for (JSONObject one : categories(classArray, latest, probe)) cls.put(one);
+            root.put("class", cls);
             root.put("list", latest == null ? new JSONArray() : latest);
         } catch (Throwable e) {
             e.printStackTrace();
+        } finally {
+            pool.shutdownNow();
         }
         return root.toString();
     }
 
     /**
-     * 分类表来源：
-     * 1. 优先 ac=list —— 标准 CMS 会把分类放在 list 里（元素只有 type_id / type_name）
-     * 2. 拿不到就用首页视频列表里每条自带的 type_id / type_name 反推（很多站 ac=list 返回的其实是视频）
+     * 分类表来源（优先级从高到低）：
+     * 1. ac=list 响应顶层的 class 数组 —— CMS 的完整分类表
+     * 2. class 缺失时，从首页视频列表里每条自带的 type_id / type_name 反推
+     *
+     * 拿到全表后只剔除“自己一条内容都没有”的父分类（点进去必然空白），其余全部保留。
      */
-    private ArrayList<JSONObject> categories(JSONArray latest) {
+    private ArrayList<JSONObject> categories(JSONArray rawClass, JSONArray latest, Probe probe) {
         if (classes != null && System.currentTimeMillis() - classesTime < CLASS_TTL) return classes;
         LinkedHashMap<String, String> map = new LinkedHashMap<>();
-        try {
-            collect(parseList(request("list", null, null, null, null, null)), map, true);
-        } catch (Throwable ignored) {
+        if (rawClass != null) collect(rawClass, map);
+        if (map.isEmpty()) collect(latest, map);
+        if (map.isEmpty()) {
+            try {
+                collect(parseClass(request("list", null, null, null, null, null)), map);
+            } catch (Throwable ignored) {
+            }
         }
-        if (map.isEmpty()) collect(latest, map, false);
+        LinkedHashMap<String, String> usable = dropEmptyParents(map, probe);
         ArrayList<JSONObject> out = new ArrayList<>();
-        for (Map.Entry<String, String> entry : map.entrySet()) {
+        for (Map.Entry<String, String> entry : usable.entrySet()) {
             JSONObject one = new JSONObject();
             try {
                 one.put("type_id", entry.getKey());
@@ -103,7 +143,107 @@ public class Cms extends Spider {
         return out;
     }
 
-    private void collect(JSONArray array, LinkedHashMap<String, String> map, boolean onlyPure) {
+    /**
+     * 剔除“只被当父类、自己没有任何视频”的分类。
+     *
+     * 采样前几页列表，找出「被别人当 type_id_1 引用、自己却从没作为 type_id 出现」的分类，
+     * 这些只是归类用的空壳，逐个用 t=分类id 探一次；探不到任何内容才从首页 tab 里去掉。
+     * 采样失败或探测失败都按“有内容”处理，宁可多留也不误删。
+     */
+    private LinkedHashMap<String, String> dropEmptyParents(LinkedHashMap<String, String> all, Probe probe) {
+        if (probe == null || probe.parents.isEmpty()) return all;
+        List<String> suspects = new ArrayList<>();
+        for (String parent : probe.parents) {
+            if (all.containsKey(parent) && !probe.self.contains(parent)) suspects.add(parent);
+        }
+        if (suspects.isEmpty()) return all;
+        Set<String> empty = probeEmpty(suspects);
+        if (empty.isEmpty()) return all;
+        LinkedHashMap<String, String> result = new LinkedHashMap<>();
+        for (Map.Entry<String, String> entry : all.entrySet()) {
+            if (!empty.contains(entry.getKey())) result.put(entry.getKey(), entry.getValue());
+        }
+        return result.size() < 2 ? all : result;
+    }
+
+    private static class Probe {
+        final Set<String> parents = new HashSet<>();
+        final Set<String> self = new HashSet<>();
+    }
+
+    /** 把“抓前几页列表”提交到给定线程池，和 ac=list 同时跑 */
+    private List<Future<JSONArray>> submitPages(ExecutorService pool) {
+        List<Future<JSONArray>> futures = new ArrayList<>();
+        for (int pg = 1; pg <= PROBE_PAGES; pg++) {
+            final String page = String.valueOf(pg);
+            futures.add(pool.submit(new Callable<JSONArray>() {
+                @Override
+                public JSONArray call() {
+                    return listOfPage(page);
+                }
+            }));
+        }
+        return futures;
+    }
+
+    /** 从采样页里收集“谁当父、谁当子” */
+    private void collectProbe(List<Future<JSONArray>> futures, Probe probe) {
+        for (Future<JSONArray> future : futures) {
+            JSONArray page = null;
+            try {
+                page = future.get(8, TimeUnit.SECONDS);
+            } catch (Throwable ignored) {
+            }
+            if (page == null) continue;
+            for (int i = 0; i < page.length(); i++) {
+                JSONObject vod = page.optJSONObject(i);
+                if (vod == null) continue;
+                String tid = text(vod, "type_id");
+                String pid = text(vod, "type_id_1");
+                if (!TextUtils.isEmpty(tid)) probe.self.add(tid);
+                if (!TextUtils.isEmpty(pid) && !"0".equals(pid)) probe.parents.add(pid);
+            }
+        }
+    }
+
+    /** 并发探测这些分类下到底有没有视频，返回“确认是空的”集合 */
+    private Set<String> probeEmpty(List<String> suspects) {
+        final Set<String> empty = new HashSet<>();
+        ExecutorService pool = Executors.newFixedThreadPool(Math.min(6, suspects.size()));
+        List<Future<Boolean>> futures = new ArrayList<>();
+        try {
+            for (final String tid : suspects) {
+                futures.add(pool.submit(new Callable<Boolean>() {
+                    @Override
+                    public Boolean call() {
+                        JSONArray list = tryQuery(AC_VIDEOLIST, tid, "1", null, null);
+                        if (list == null || list.length() == 0) {
+                            list = tryQuery(AC_DETAIL, tid, "1", null, null);
+                        }
+                        return list == null || list.length() == 0;
+                    }
+                }));
+            }
+            for (int i = 0; i < futures.size(); i++) {
+                try {
+                    if (Boolean.TRUE.equals(futures.get(i).get(8, TimeUnit.SECONDS))) empty.add(suspects.get(i));
+                } catch (Throwable ignored) {
+                    // 探测失败：当作有内容，不剔除
+                }
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        return empty;
+    }
+
+    private JSONArray listOfPage(String pg) {
+        JSONArray list = tryQuery(AC_VIDEOLIST, null, pg, null, null);
+        if (list == null || list.length() == 0) list = tryQuery(AC_DETAIL, null, pg, null, null);
+        return list;
+    }
+
+    private void collect(JSONArray array, LinkedHashMap<String, String> map) {
         if (array == null) return;
         for (int i = 0; i < array.length(); i++) {
             JSONObject item = array.optJSONObject(i);
@@ -111,8 +251,6 @@ public class Cms extends Spider {
             String id = text(item, "type_id");
             String name = text(item, "type_name");
             if (TextUtils.isEmpty(id) || TextUtils.isEmpty(name)) continue;
-            // 分类表里不该夹带视频，遇到 vod_name 说明这个 ac 返回的是视频列表
-            if (onlyPure && !TextUtils.isEmpty(text(item, "vod_name"))) continue;
             if (!map.containsKey(id)) map.put(id, name);
         }
     }
@@ -237,12 +375,23 @@ public class Cms extends Spider {
     }
 
     private JSONArray parseList(String body) {
+        JSONObject obj = parseObject(body);
+        return obj == null ? null : obj.optJSONArray("list");
+    }
+
+    /** 顶层 class 数组（CMS 的完整分类表） */
+    private JSONArray parseClass(String body) {
+        JSONObject obj = parseObject(body);
+        return obj == null ? null : obj.optJSONArray("class");
+    }
+
+    private JSONObject parseObject(String body) {
         if (TextUtils.isEmpty(body)) return null;
         String trimmed = body.trim();
         // XML 格式的接口（ac=list 返回 xml 的老站）暂不支持，交给后续版本
         if (!trimmed.startsWith("{")) return null;
         try {
-            return new JSONObject(trimmed).optJSONArray("list");
+            return new JSONObject(trimmed);
         } catch (Throwable e) {
             return null;
         }

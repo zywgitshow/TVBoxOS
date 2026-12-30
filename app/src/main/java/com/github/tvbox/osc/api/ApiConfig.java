@@ -15,7 +15,8 @@ import com.github.catvod.crawler.JsLoader;
 import com.github.catvod.crawler.pyLoader;
 import com.github.catvod.crawler.Spider;
 import com.github.catvod.crawler.python.IPyLoader;
-import com.github.catvod.spider.Cms;
+import com.github.tvbox.osc.cms.DirectCms;
+
 import com.github.tvbox.osc.base.App;
 import com.github.tvbox.osc.bean.LiveChannelGroup;
 import com.github.tvbox.osc.bean.IJKCode;
@@ -61,6 +62,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
@@ -94,7 +96,8 @@ public class ApiConfig {
     private final JarLoader jarLoader = new JarLoader();
 
     // 直连 CMS 站（api 直接是 http 接口地址）的 spider 缓存，key = siteKey@api
-    private final Map<String, Spider> directCmsSpiders = new HashMap<>();
+    // 用 ConcurrentHashMap：首屏可能在多个线程同时取同一个站的 spider
+    private final Map<String, Spider> directCmsSpiders = new ConcurrentHashMap<>();
     private final JsLoader jsLoader = new JsLoader();
     private final IPyLoader pyLoader =  new pyLoader();
     private final Gson gson;
@@ -1486,7 +1489,7 @@ public class ApiConfig {
         String cacheKey = MD5.string2MD5(sourceBean.getKey() + "@" + api);
         Spider cached = directCmsSpiders.get(cacheKey);
         if (cached != null) return cached;
-        Cms spider = new Cms().api(api);
+        DirectCms spider = new DirectCms().api(api);
         spider.siteKey = sourceBean.getKey();
         spider.init(App.getInstance(), sourceBean.getExt() == null ? "" : sourceBean.getExt());
         directCmsSpiders.put(cacheKey, spider);
