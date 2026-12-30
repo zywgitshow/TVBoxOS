@@ -219,8 +219,15 @@ public class JarLoader {
             try {
                 if (!MAIN_KEY.equals(jaKey)) parseJar(jaKey, jar);
                 DexClassLoader loader = loaders.get(jaKey);
-                if (loader == null) return new SpiderNull();
-                Spider spider = (Spider) loader.loadClass("com.github.catvod.spider." + className(api)).newInstance();
+                Class<?> spiderClass = null;
+                try {
+                    if (loader != null) spiderClass = loader.loadClass("com.github.catvod.spider." + className(api));
+                } catch (Throwable ignored) {
+                    // jar 里没有这个类，继续找内置
+                }
+                // 内置 spider（如 csp_Cms）：外置 jar 里找不到时回退到 App 自身 classloader
+                if (spiderClass == null) spiderClass = Class.forName("com.github.catvod.spider." + className(api));
+                Spider spider = (Spider) spiderClass.newInstance();
                 spider.siteKey = key;
                 spider.initApi(new SpiderApi());
                 spider.init(App.getInstance(), ext);

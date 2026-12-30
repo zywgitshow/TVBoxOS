@@ -15,6 +15,7 @@ import com.github.catvod.crawler.JsLoader;
 import com.github.catvod.crawler.pyLoader;
 import com.github.catvod.crawler.Spider;
 import com.github.catvod.crawler.python.IPyLoader;
+import com.github.catvod.spider.Cms;
 import com.github.tvbox.osc.base.App;
 import com.github.tvbox.osc.bean.LiveChannelGroup;
 import com.github.tvbox.osc.bean.IJKCode;
@@ -91,6 +92,9 @@ public class ApiConfig {
     private final SourceBean emptyHome = new SourceBean();
 
     private final JarLoader jarLoader = new JarLoader();
+
+    // 直连 CMS 站（api 直接是 http 接口地址）的 spider 缓存，key = siteKey@api
+    private final Map<String, Spider> directCmsSpiders = new HashMap<>();
     private final JsLoader jsLoader = new JsLoader();
     private final IPyLoader pyLoader =  new pyLoader();
     private final Gson gson;
@@ -1461,10 +1465,32 @@ public class ApiConfig {
             pyLoader.setRecentPyKey(currentPyKey);
             return pyLoader.getSpider(sourceBean.getKey(), sourceBean.getApi(), sourceBean.getExt());
         }
+        else if (isDirectApi(sourceBean.getApi())) {
+            // api 直接是 CMS 接口地址的站点，走内置直连 spider，不需要 jar
+            currentPyKey = "";
+            return getDirectCmsSpider(sourceBean);
+        }
         else {
             currentPyKey = "";
             return jarLoader.getSpider(sourceBean.getKey(), sourceBean.getApi(), sourceBean.getExt(), sourceBean.getJar());
         }
+    }
+
+    private boolean isDirectApi(String api) {
+        if (TextUtils.isEmpty(api)) return false;
+        return api.startsWith("http://") || api.startsWith("https://");
+    }
+
+    private Spider getDirectCmsSpider(SourceBean sourceBean) {
+        String api = sourceBean.getApi() == null ? "" : sourceBean.getApi();
+        String cacheKey = MD5.string2MD5(sourceBean.getKey() + "@" + api);
+        Spider cached = directCmsSpiders.get(cacheKey);
+        if (cached != null) return cached;
+        Cms spider = new Cms().api(api);
+        spider.siteKey = sourceBean.getKey();
+        spider.init(App.getInstance(), sourceBean.getExt() == null ? "" : sourceBean.getExt());
+        directCmsSpiders.put(cacheKey, spider);
+        return spider;
     }
 
     public Spider getPyCSP(String url) {
