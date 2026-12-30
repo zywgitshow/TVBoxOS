@@ -360,11 +360,14 @@ public class HomeActivity extends BaseActivity {
         });
     }
 
-    private static final long HOME_SORT_TIMEOUT = 35000L;
+    private static final long HOME_SORT_TIMEOUT = 6000L;
 
     /**
      * 首页 loading 的兜底：正常由 sortResult 回调关闭，一旦回调丢失（请求卡死 / 结果被丢弃 /
-     * 站点没有返回），这里强制收掉 loading，避免页面一直转圈只能按返回。
+     * 站点没有返回），6 秒后强制收掉 loading，先让版面出内容（推荐位会走豆瓣），数据回来再刷新。
+     *
+     * 注意：这里刻意不清 loadingSourceKey —— 回调依赖它判断“结果是不是我要的”，
+     * 清掉的话迟到的数据会被 observer 直接丢弃，页面就永远空着。
      */
     private final Runnable homeSortTimeout = new Runnable() {
         @Override
@@ -372,7 +375,6 @@ public class HomeActivity extends BaseActivity {
             if (!homeSortLoading && loadingSourceKey == null) return;
             LOG.i("echo--homeSort-timeout--force showSuccess");
             homeSortLoading = false;
-            loadingSourceKey = null;
             showSuccess();
         }
     };

@@ -7,11 +7,14 @@ import androidx.collection.ArrayMap;
 
 import com.github.catvod.crawler.Spider;
 import com.github.catvod.net.OkHttp;
+import com.github.tvbox.osc.util.MD5;
+import com.orhanobut.hawk.Hawk;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -45,19 +48,31 @@ public class DirectCms extends Spider {
     private static final String AC_VIDEOLIST = "videolist";
     private static final String AC_DETAIL = "detail";
 
-    /** 分类表缓存时长，避免每次进首页都重复打请求 */
+    /** 分类表内存缓存时长，避免短时间反复进首页都重复打请求 */
     private static final long CLASS_TTL = 10 * 60 * 1000L;
 
-    /** 判断“分类下到底有没有内容”时采样的列表页数（每页约 20 条，并发抓取） */
+    /** 精修后的分类表落盘缓存时长：冷启动也直接读本地，不再联网 */
+    private static final long PERSIST_TTL = 24 * 60 * 60 * 1000L;
+
+    /** 后台精修时采样的列表页数（每页约 20 条，只影响后台，不影响首屏） */
     private static final int PROBE_PAGES = 3;
+
+    private static final String CACHE_PREFIX = "dcms_cls_";
+
+    /** 后台精修线程：全局单线程，绝不参与首屏 */
+    private static final ExecutorService REFINE_POOL = Executors.newSingleThreadExecutor();
+    private static final Set<String> REFINING = Collections.synchronizedSet(new HashSet<String>());
 
     private String api = "";
     private String extend = "";
     /** 该站可用的列表 ac（videolist / detail），探测后记住 */
     private String listAc = "";
     private boolean acProbed;
-    private ArrayList<JSONObject> classes;
-    private long classesTime;
+    private volatile ArrayList<JSONObject> classes;
+    private volatile long classesTime;
+    /** 当前 classes 是否已经是“剔除过空父类”的精修结果 */
+    private volatile boolean refined;
+    private volatile long refinedTime;
 
     /** 由 ApiConfig 在路由时显式注入接口地址 */
     public DirectCms api(String url) {
@@ -77,59 +92,109 @@ public class DirectCms extends Spider {
     @Override
     public String homeContent(boolean filter) {
         JSONObject root = new JSONObject();
-        ExecutorService pool = Executors.newFixedThreadPool(PROBE_PAGES + 1);
         try {
-            // 第一波并发：ac=list（class 全表 + 最新列表）和采样页同时发起，别串行等
-            Future<String> homeFuture = pool.submit(new Callable<String>() {
-                @Override
-                public String call() throws Exception {
-                    return request("list", null, null, null, null, null);
-                }
-            });
-            List<Future<JSONArray>> pages = submitPages(pool);
-            Probe probe = new Probe();
+            // 首屏只发一个请求：ac=list 同时拿分类全表和最新列表。
+            // 采样、分类探测这些重活一律放到后台，绝不参与首屏，否则首页会慢到转圈。
             JSONObject obj = null;
             try {
-                obj = parseObject(homeFuture.get(10, TimeUnit.SECONDS));
+                obj = parseObject(request("list", null, null, null, null, null));
             } catch (Throwable ignored) {
             }
-            collectProbe(pages, probe);
             JSONArray classArray = obj == null ? null : obj.optJSONArray("class");
             JSONArray latest = obj == null ? null : obj.optJSONArray("list");
-            if (latest == null || latest.length() == 0) latest = fetchList(null, "1", null, null);
+            if (latest == null) latest = new JSONArray();
             JSONArray cls = new JSONArray();
-            for (JSONObject one : categories(classArray, latest, probe)) cls.put(one);
+            for (JSONObject one : firstPaintClasses(classArray, latest)) cls.put(one);
             root.put("class", cls);
-            root.put("list", latest == null ? new JSONArray() : latest);
+            root.put("list", latest);
+            // 精修分类放后台，算完落盘，下次进首页才用
+            scheduleRefine();
         } catch (Throwable e) {
             e.printStackTrace();
-        } finally {
-            pool.shutdownNow();
         }
         return root.toString();
     }
 
     /**
-     * 分类表来源（优先级从高到低）：
-     * 1. ac=list 响应顶层的 class 数组 —— CMS 的完整分类表
-     * 2. class 缺失时，从首页视频列表里每条自带的 type_id / type_name 反推
-     *
-     * 拿到全表后只剔除“自己一条内容都没有”的父分类（点进去必然空白），其余全部保留。
+     * 首屏分类表，三级取用，全部零等待：
+     * 1. 内存缓存（10 分钟内）
+     * 2. 本地落盘缓存（24 小时内，含已剔除空父类的精修结果）
+     * 3. 本次请求的 class 全表（缺了才从列表反推）
      */
-    private ArrayList<JSONObject> categories(JSONArray rawClass, JSONArray latest, Probe probe) {
-        if (classes != null && System.currentTimeMillis() - classesTime < CLASS_TTL) return classes;
-        LinkedHashMap<String, String> map = new LinkedHashMap<>();
-        if (rawClass != null) collect(rawClass, map);
-        if (map.isEmpty()) collect(latest, map);
-        if (map.isEmpty()) {
-            try {
-                collect(parseClass(request("list", null, null, null, null, null)), map);
-            } catch (Throwable ignored) {
-            }
+    private ArrayList<JSONObject> firstPaintClasses(JSONArray rawClass, JSONArray latest) {
+        long now = System.currentTimeMillis();
+        ArrayList<JSONObject> cached = classes;
+        if (cached != null && !cached.isEmpty() && now - classesTime < CLASS_TTL) return cached;
+        ArrayList<JSONObject> restored = restore();
+        if (restored != null && !restored.isEmpty()) {
+            classes = restored;
+            classesTime = now;
+            return restored;
         }
-        LinkedHashMap<String, String> usable = dropEmptyParents(map, probe);
+        LinkedHashMap<String, String> map = new LinkedHashMap<>();
+        collect(rawClass, map);
+        if (map.isEmpty()) collect(latest, map);
+        ArrayList<JSONObject> out = toClassList(map);
+        if (!out.isEmpty()) {
+            classes = out;
+            classesTime = now;
+        }
+        return out;
+    }
+
+    /** 后台精修：已有精修结果（24 小时内）就直接跳过 */
+    private void scheduleRefine() {
+        long now = System.currentTimeMillis();
+        if (refined && now - refinedTime < PERSIST_TTL) return;
+        if (!REFINING.add(api)) return;
+        REFINE_POOL.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    refine();
+                } catch (Throwable ignored) {
+                } finally {
+                    REFINING.remove(api);
+                }
+            }
+        });
+    }
+
+    /**
+     * 采样列表页，找出「只被当父类、自己从没作为 type_id 出现」的分类，逐个探测，
+     * 确认 0 条的从 tab 里剔掉。全部在后台线程完成，慢一点不影响首屏。
+     */
+    private void refine() {
+        ArrayList<JSONObject> base = classes;
+        if (base == null || base.isEmpty() || refined) return;
+        LinkedHashMap<String, String> map = new LinkedHashMap<>();
+        for (JSONObject one : base) {
+            String id = text(one, "type_id");
+            String name = text(one, "type_name");
+            if (TextUtils.isEmpty(id) || TextUtils.isEmpty(name)) continue;
+            if (!map.containsKey(id)) map.put(id, name);
+        }
+        if (map.isEmpty()) return;
+        ExecutorService pool = Executors.newFixedThreadPool(PROBE_PAGES);
+        Probe probe = new Probe();
+        try {
+            collectProbe(submitPages(pool), probe);
+        } catch (Throwable ignored) {
+        } finally {
+            pool.shutdownNow();
+        }
+        ArrayList<JSONObject> out = toClassList(dropEmptyParents(map, probe));
+        if (out.size() < 2) return;
+        classes = out;
+        classesTime = System.currentTimeMillis();
+        refined = true;
+        refinedTime = classesTime;
+        persist(out);
+    }
+
+    private ArrayList<JSONObject> toClassList(LinkedHashMap<String, String> map) {
         ArrayList<JSONObject> out = new ArrayList<>();
-        for (Map.Entry<String, String> entry : usable.entrySet()) {
+        for (Map.Entry<String, String> entry : map.entrySet()) {
             JSONObject one = new JSONObject();
             try {
                 one.put("type_id", entry.getKey());
@@ -138,9 +203,46 @@ public class DirectCms extends Spider {
             }
             out.add(one);
         }
-        classes = out;
-        classesTime = System.currentTimeMillis();
         return out;
+    }
+
+    private ArrayList<JSONObject> fromArray(JSONArray array) {
+        ArrayList<JSONObject> out = new ArrayList<>();
+        if (array == null) return out;
+        for (int i = 0; i < array.length(); i++) {
+            JSONObject one = array.optJSONObject(i);
+            if (one != null) out.add(one);
+        }
+        return out;
+    }
+
+    /** 读落盘的精修分类表，过期或损坏返回 null */
+    private ArrayList<JSONObject> restore() {
+        try {
+            String key = CACHE_PREFIX + MD5.string2MD5(api);
+            long time = Hawk.get(key + "_t", 0L);
+            if (time <= 0 || System.currentTimeMillis() - time > PERSIST_TTL) return null;
+            String json = Hawk.get(key, "");
+            if (TextUtils.isEmpty(json)) return null;
+            ArrayList<JSONObject> out = fromArray(new JSONArray(json));
+            if (out.isEmpty()) return null;
+            refined = true;
+            refinedTime = time;
+            return out;
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    private void persist(ArrayList<JSONObject> list) {
+        try {
+            JSONArray arr = new JSONArray();
+            for (JSONObject one : list) arr.put(one);
+            String key = CACHE_PREFIX + MD5.string2MD5(api);
+            Hawk.put(key, arr.toString());
+            Hawk.put(key + "_t", System.currentTimeMillis());
+        } catch (Throwable ignored) {
+        }
     }
 
     /**
@@ -380,11 +482,6 @@ public class DirectCms extends Spider {
     }
 
     /** 顶层 class 数组（CMS 的完整分类表） */
-    private JSONArray parseClass(String body) {
-        JSONObject obj = parseObject(body);
-        return obj == null ? null : obj.optJSONArray("class");
-    }
-
     private JSONObject parseObject(String body) {
         if (TextUtils.isEmpty(body)) return null;
         String trimmed = body.trim();
