@@ -131,6 +131,9 @@ jobs:
           if not os.path.exists('build.log'):
               raise SystemExit('no build.log')
           log = open('build.log', 'rb').read().decode('utf-8', 'ignore')
+          tail = [l.strip() for l in log.strip().splitlines()[-30:] if l.strip()]
+          msg = " | ".join(tail)[:3000]
+          print("::error title=BUILD_FAILED::" + msg.replace("%", "%25").replace("\r", "").replace("\n", "%0A"))
           payload = {
               "message": f"ci: build log of run {os.environ.get('GITHUB_RUN_NUMBER')}",
               "content": base64.b64encode(log[-30000:].encode()).decode(),
