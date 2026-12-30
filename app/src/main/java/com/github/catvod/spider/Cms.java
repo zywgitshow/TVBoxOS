@@ -2,7 +2,8 @@ package com.github.catvod.spider;
 
 import android.content.Context;
 import android.text.TextUtils;
-import android.util.ArrayMap;
+
+import androidx.collection.ArrayMap;
 
 import com.github.catvod.crawler.Spider;
 import com.github.catvod.net.OkHttp;
