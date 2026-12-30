@@ -26,33 +26,64 @@ jobs:
 
       - name: Prepare signing config
         run: |
-          mkdir -p "$RUNNER_TEMP/sign"
-          cp .github/workflows/TVBoxOSC.jks "$RUNNER_TEMP/sign/tvbox.jks"
-          test -s "$RUNNER_TEMP/sign/tvbox.jks"
-          cat > "$RUNNER_TEMP/sign/init.gradle" <<'EOF'
-          allprojects { p ->
-              p.plugins.withId('com.android.application') {
-                  def android = p.extensions.getByName('android')
-                  def sign = android.signingConfigs.create('ciSign')
-                  sign.storeFile = new File(System.getenv('RUNNER_TEMP') + '/sign/tvbox.jks')
-                  sign.storePassword = 'TVBoxOSC'
-                  sign.keyAlias = 'TVBoxOSC'
-                  sign.keyPassword = 'TVBoxOSC'
-                  p.afterEvaluate {
-                      android.buildTypes.release.signingConfig = sign
-                  }
+          set -e
+          cp .github/workflows/TVBoxOSC.jks app/tvbox.jks
+          test -s app/tvbox.jks
+          python3 - <<'PY'
+          p = 'app/build.gradle'
+          s = open(p, encoding='utf-8').read()
+          assert 'signingConfigs' not in s, 'signingConfigs 已存在'
+          cfg = '''    signingConfigs {
+              myConfig {
+                  storeFile file("tvbox.jks")
+                  storePassword "TVBoxOSC"
+                  keyAlias "TVBoxOSC"
+                  keyPassword "TVBoxOSC"
               }
           }
-          EOF
-          printf '\norg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8\n' >> gradle.properties
-          echo "SDK: $ANDROID_HOME / $ANDROID_SDK_ROOT"
+
+          '''
+          s = s.replace('    defaultConfig {', cfg + '    defaultConfig {', 1)
+          s = s.replace('        release {', '        release {\n            signingConfig signingConfigs.myConfig', 1)
+          assert 'signingConfig signingConfigs.myConfig' in s
+          open(p, 'w', encoding='utf-8').write(s)
+          print(s[:1200])
+          PY
+          printf '\nRELEASE_STORE_FILE=tvbox.jks\n' >> gradle.properties
+          grep -n "signingConfigs\|signingConfig signing" app/build.gradle
 
       - name: Build release APK (java flavor)
         run: |
           chmod +x gradlew
-          ./gradlew assembleJavaRelease --no-daemon --stacktrace --init-script "$RUNNER_TEMP/sign/init.gradle"
+          ./gradlew assembleJavaRelease --no-daemon --stacktrace 2>&1 | tee build.log
+          exit ${PIPESTATUS[0]}
+
+      - name: Upload failure log into repo
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, urllib.request
+          log = open('build.log', 'rb').read().decode('utf-8', 'ignore')
+          tail = log[-30000:]
+          payload = {
+              "message": f"ci: build log of run {os.environ.get('GITHUB_RUN_NUMBER')}",
+              "content": base64.b64encode(tail.encode()).decode(),
+              "branch": "main",
+          }
+          url = f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/contents/ci-logs/run-{os.environ.get('GITHUB_RUN_NUMBER')}.txt"
+          req = urllib.request.Request(url, data=json.dumps(payload).encode(), method="PUT",
+                                       headers={"Authorization": "Bearer " + os.environ['GITHUB_TOKEN'],
+                                                "Accept": "application/vnd.github+json",
+                                                "Content-Type": "application/json"})
+          try:
+              with urllib.request.urlopen(req) as r:
+                  print("uploaded", r.status)
+          except Exception as e:
+              print("upload failed", e)
+          PY
 
       - name: Collect and verify APK
+        if: success()
         run: |
           mkdir -p out
           find app/build/outputs/apk -name "*.apk" -exec cp {} out/ \;
@@ -61,6 +92,7 @@ jobs:
           for f in out/*.apk; do "$BT/apksigner" verify --print-certs "$f" | head -8 || true; done
 
       - name: Upload artifact
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: TVBox-apk-${{ github.run_number }}
@@ -68,6 +100,7 @@ jobs:
           retention-days: 14
 
       - name: Publish release
+        if: success()
         continue-on-error: true
         uses: softprops/action-gh-release@v2
         with:
