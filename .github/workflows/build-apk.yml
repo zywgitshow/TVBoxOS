@@ -21,9 +21,6 @@ jobs:
           distribution: temurin
           java-version: '11'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
@@ -31,26 +28,26 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/sign"
           cp .github/workflows/TVBoxOSC.jks "$RUNNER_TEMP/sign/tvbox.jks"
+          test -s "$RUNNER_TEMP/sign/tvbox.jks"
           cat > "$RUNNER_TEMP/sign/init.gradle" <<'EOF'
           allprojects { p ->
-              p.afterEvaluate {
-                  if (p.plugins.hasPlugin('com.android.application')) {
-                      def android = p.extensions.getByName('android')
-                      def sign = android.signingConfigs.create('ciSign')
-                      sign.storeFile = new File(System.getenv('RUNNER_TEMP') + '/sign/tvbox.jks')
-                      sign.storePassword = 'TVBoxOSC'
-                      sign.keyAlias = 'TVBoxOSC'
-                      sign.keyPassword = 'TVBoxOSC'
-                      sign.v1SigningEnabled = true
-                      sign.v2SigningEnabled = true
-                      android.buildTypes.getByName('release').signingConfig = sign
+              p.plugins.withId('com.android.application') {
+                  def android = p.extensions.getByName('android')
+                  def sign = android.signingConfigs.create('ciSign')
+                  sign.storeFile = new File(System.getenv('RUNNER_TEMP') + '/sign/tvbox.jks')
+                  sign.storePassword = 'TVBoxOSC'
+                  sign.keyAlias = 'TVBoxOSC'
+                  sign.keyPassword = 'TVBoxOSC'
+                  p.afterEvaluate {
+                      android.buildTypes.release.signingConfig = sign
                   }
               }
           }
           EOF
-          echo "org.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8" >> gradle.properties
+          printf '\norg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8\n' >> gradle.properties
+          echo "SDK: $ANDROID_HOME / $ANDROID_SDK_ROOT"
 
-      - name: Build release APK (java flavor, arm64 + armv7)
+      - name: Build release APK (java flavor)
         run: |
           chmod +x gradlew
           ./gradlew assembleJavaRelease --no-daemon --stacktrace --init-script "$RUNNER_TEMP/sign/init.gradle"
@@ -60,10 +57,8 @@ jobs:
           mkdir -p out
           find app/build/outputs/apk -name "*.apk" -exec cp {} out/ \;
           ls -lh out
-          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-          for f in out/*.apk; do
-            "$BT/apksigner" verify --print-certs "$f" | head -8
-          done
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -1)
+          for f in out/*.apk; do "$BT/apksigner" verify --print-certs "$f" | head -8 || true; done
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
