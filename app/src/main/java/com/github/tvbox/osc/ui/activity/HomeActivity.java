@@ -199,19 +199,15 @@ public class HomeActivity extends BaseActivity {
                         public void run() {
                             TextView textView = view.findViewById(R.id.tvTitle);
                             textView.getPaint().setFakeBoldText(false);
-                            if (sortFocused == p) {
-                                view.animate().scaleX(1.1f).scaleY(1.1f).setInterpolator(new BounceInterpolator()).setDuration(300).start();
-                                textView.setTextColor(HomeActivity.this.getResources().getColor(R.color.color_FFFFFF));
-                            } else {
-                                view.animate().scaleX(1.0f).scaleY(1.0f).setDuration(300).start();
-                                textView.setTextColor(HomeActivity.this.getResources().getColor(R.color.color_BBFFFFFF));
-                                view.findViewById(R.id.tvFilter).setVisibility(View.GONE);
-                                view.findViewById(R.id.tvFilterColor).setVisibility(View.GONE);
-                            }
+                            // 焦点离开即回落：放大只表示“焦点在哪”，当前分类由底部短标单独标记
+                            view.animate().scaleX(1.0f).scaleY(1.0f).setDuration(200).start();
+                            textView.setTextColor(HomeActivity.this.getResources().getColor(R.color.color_BBFFFFFF));
+                            View filter = view.findViewById(R.id.tvFilter);
+                            View filterColor = view.findViewById(R.id.tvFilterColor);
+                            if (filter != null) filter.setVisibility(View.GONE);
+                            if (filterColor != null) filterColor.setVisibility(View.GONE);
                             textView.invalidate();
                         }
-
-                        public final int p = position;
                     }, 10);
                 }
             }
@@ -226,6 +222,11 @@ public class HomeActivity extends BaseActivity {
                     textView.getPaint().setFakeBoldText(true);
                     textView.setTextColor(HomeActivity.this.getResources().getColor(R.color.color_FFFFFF));
                     textView.invalidate();
+                    // 分类切换：短标挪到本项（就地刷新，不重建列表以免打断焦点动画）
+                    sortAdapter.setSelectedPos(position);
+                    syncSortIndicator();
+                    View indicator = view.findViewById(R.id.vIndicator);
+                    if (indicator != null) indicator.setVisibility(View.VISIBLE);
                     MovieSort.SortData sortData = sortAdapter.getItem(position);
                     if (!sortData.filters.isEmpty()) {
                         showFilterIcon(sortData.filterSelectCount());
@@ -546,7 +547,9 @@ public class HomeActivity extends BaseActivity {
         }
         loadingSourceKey = home.getKey();
         if (!keepCurrentContent) {
-            showLoading();
+            // 加载态带上站名：电视上只有一个转圈，用户看不出在等哪一站
+            String siteName = home.getName();
+            showLoading(siteName == null || siteName.isEmpty() ? null : "正在加载 " + siteName + " …");
         }
         mHandler.removeCallbacks(homeSortTimeout);
         mHandler.postDelayed(homeSortTimeout, HOME_SORT_TIMEOUT);
@@ -597,10 +600,29 @@ public class HomeActivity extends BaseActivity {
         }
     }
 
+    /**
+     * 把已绑定项的底部短标对齐到当前分类。切站、刷新分类后列表可能只局部更新，
+     * 不重绑就刷新不到，这里按 adapter 记录的选中位统一纠一次。
+     */
+    private void syncSortIndicator() {
+        if (mGridView == null) return;
+        int selected = sortAdapter.getSelectedPos();
+        for (int i = 0; i < mGridView.getChildCount(); i++) {
+            View child = mGridView.getChildAt(i);
+            if (child == null) continue;
+            View indicator = child.findViewById(R.id.vIndicator);
+            if (indicator == null) continue;
+            int pos = mGridView.getChildAdapterPosition(child);
+            indicator.setVisibility(pos == selected ? View.VISIBLE : View.INVISIBLE);
+        }
+    }
+
     private void updateSortData(List<MovieSort.SortData> newSortData) {
         if (newSortData == null) {
             newSortData = new ArrayList<>();
         }
+        // 分类列表要换了，旧的选中位不再成立，先清掉再由焦点重新写入
+        sortAdapter.setSelectedPos(-1);
         List<MovieSort.SortData> oldSortData = sortAdapter.getData();
         if (oldSortData.isEmpty()
                 || newSortData.isEmpty()
@@ -609,6 +631,7 @@ public class HomeActivity extends BaseActivity {
                 || !"my0".equals(oldSortData.get(0).id)
                 || !"my0".equals(newSortData.get(0).id)) {
             sortAdapter.setNewData(newSortData);
+            scheduleSyncSortIndicator();
             return;
         }
         int oldTailCount = oldSortData.size() - 1;
@@ -620,6 +643,17 @@ public class HomeActivity extends BaseActivity {
             oldSortData.addAll(newSortData.subList(1, newSortData.size()));
             sortAdapter.notifyItemRangeInserted(1, newSortData.size() - 1);
         }
+        scheduleSyncSortIndicator();
+    }
+
+    private void scheduleSyncSortIndicator() {
+        if (mGridView == null) return;
+        mGridView.post(new Runnable() {
+            @Override
+            public void run() {
+                syncSortIndicator();
+            }
+        });
     }
 
     @SuppressLint("NotifyDataSetChanged")

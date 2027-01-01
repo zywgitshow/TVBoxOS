@@ -10,7 +10,9 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Looper;
 import android.util.DisplayMetrics;
+import android.text.TextUtils;
 import android.view.View;
+import android.widget.TextView;
 
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AppCompatActivity;
@@ -207,9 +209,60 @@ public abstract class BaseActivity extends AppCompatActivity implements CustomAd
     }
 
     protected void showLoading() {
-        if (mLoadService != null) {
-            mLoadService.showCallback(LoadingCallback.class);
+        showLoading(null);
+    }
+
+    /**
+     * 带说明的加载态：告诉用户正在等什么，超过 3 秒补一句“网络较慢，按返回可重试”。
+     * 电视上只有一个转圈时，用户没法判断该继续等还是该退出去。
+     */
+    protected void showLoading(final String tip) {
+        if (mLoadService == null) return;
+        mLoadService.showCallback(LoadingCallback.class);
+        View decor = getWindow() == null ? null : getWindow().getDecorView();
+        if (decor == null) return;
+        pendingLoadingTip = tip;
+        decor.removeCallbacks(loadingTipApply);
+        decor.removeCallbacks(loadingSlowTip);
+        decor.postDelayed(loadingTipApply, 80);
+        decor.postDelayed(loadingSlowTip, 3000);
+    }
+
+    private String pendingLoadingTip;
+
+    private final Runnable loadingTipApply = new Runnable() {
+        @Override
+        public void run() {
+            applyLoadingTip(pendingLoadingTip);
         }
+    };
+
+    private void applyLoadingTip(String tip) {
+        View decor = getWindow() == null ? null : getWindow().getDecorView();
+        if (decor == null) return;
+        TextView tv = decor.findViewById(R.id.tvLoadingTip);
+        if (tv == null) return;
+        tv.setVisibility(View.VISIBLE);
+        tv.setText(TextUtils.isEmpty(tip) ? getString(R.string.app_loading_tip) : tip);
+    }
+
+    private final Runnable loadingSlowTip = new Runnable() {
+        @Override
+        public void run() {
+            View decor = getWindow() == null ? null : getWindow().getDecorView();
+            if (decor == null) return;
+            TextView tv = decor.findViewById(R.id.tvLoadingTip);
+            if (tv == null || tv.getVisibility() != View.VISIBLE) return;
+            tv.setText(R.string.app_loading_slow_tip);
+        }
+    };
+
+    private void cancelLoadingTip() {
+        View decor = getWindow() == null ? null : getWindow().getDecorView();
+        if (decor == null) return;
+        decor.removeCallbacks(loadingTipApply);
+        decor.removeCallbacks(loadingSlowTip);
+        pendingLoadingTip = null;
     }
 
     protected boolean isLoading() {
@@ -220,12 +273,14 @@ public abstract class BaseActivity extends AppCompatActivity implements CustomAd
     }
 
     protected void showEmpty() {
+        cancelLoadingTip();
         if (null != mLoadService) {
             mLoadService.showCallback(EmptyCallback.class);
         }
     }
 
     protected void showSuccess() {
+        cancelLoadingTip();
         if (null != mLoadService) {
             mLoadService.showSuccess();
         }
