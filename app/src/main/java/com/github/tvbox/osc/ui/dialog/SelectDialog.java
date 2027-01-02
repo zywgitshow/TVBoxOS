@@ -34,6 +34,13 @@ public class SelectDialog<T> extends BaseDialog {
         super.onCreate(savedInstanceState);
     }
 
+    private boolean notifyOnSameSelect = false;
+
+    /** 让"点击当前选中项"也能回调，用于站点编辑等场景 */
+    public void setNotifyOnSameSelect(boolean notifyOnSameSelect) {
+        this.notifyOnSameSelect = notifyOnSameSelect;
+    }
+
     public void setTip(String tip) {
         ((TextView) findViewById(R.id.title)).setText(tip);
     }
@@ -44,6 +51,7 @@ public class SelectDialog<T> extends BaseDialog {
         final int selectIdx = select;
         SelectDialogAdapter<T> adapter = new SelectDialogAdapter<>(sourceBeanSelectDialogInterface, sourceBeanItemCallback);
         adapter.setData(data, select);
+        adapter.setNotifySameSelect(notifyOnSameSelect);
         TvRecyclerView tvRecyclerView = findViewById(R.id.list);
         tvRecyclerView.setAdapter(adapter);
         tvRecyclerView.setSelectedPosition(select);

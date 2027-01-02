@@ -54,6 +54,13 @@ public class SelectDialogAdapter<T> extends ListAdapter<T, SelectDialogAdapter.S
 
     private int select = 0;
 
+    /** 为 true 时点击当前选中项也回调调用方（站点隐藏等编辑场景需要），且不改变选中位置 */
+    private boolean notifySameSelect = false;
+
+    public void setNotifySameSelect(boolean notifySameSelect) {
+        this.notifySameSelect = notifySameSelect;
+    }
+
     private SelectDialogInterface dialogInterface;
 
     public SelectDialogAdapter(SelectDialogInterface dialogInterface, DiffUtil.ItemCallback diffCallback) {
@@ -95,11 +102,16 @@ public class SelectDialogAdapter<T> extends ListAdapter<T, SelectDialogAdapter.S
         holder.itemView.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                if (position == select)
+                if (position == select) {
+                    if (!notifySameSelect) return;
+                    dialogInterface.click(value, position);
                     return;
-                notifyItemChanged(select);
-                select = position;
-                notifyItemChanged(select);
+                }
+                if (!notifySameSelect) {
+                    notifyItemChanged(select);
+                    select = position;
+                    notifyItemChanged(select);
+                }
                 dialogInterface.click(value, position);
             }
         });

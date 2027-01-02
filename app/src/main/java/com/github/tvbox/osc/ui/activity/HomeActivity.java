@@ -32,6 +32,7 @@ import androidx.viewpager.widget.ViewPager;
 
 import com.github.tvbox.osc.R;
 import com.github.tvbox.osc.api.ApiConfig;
+import com.github.tvbox.osc.api.SiteSpeedTester;
 import com.github.tvbox.osc.base.BaseActivity;
 import com.github.tvbox.osc.base.BaseLazyFragment;
 import com.github.tvbox.osc.bean.AbsSortXml;
@@ -73,6 +74,8 @@ import java.io.File;
 import java.lang.reflect.Field;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
@@ -888,6 +891,10 @@ public class HomeActivity extends BaseActivity {
     }
 
     private SelectDialog<SourceBean> mSiteSwitchDialog;
+    /** 站点列表处于编辑态：选站不切站，改为隐藏该站点 */
+    private boolean siteEditMode = false;
+    /** 正在测速，避免重复点击 */
+    private boolean siteSpeedTesting = false;
 
     void showSiteSwitch() {
         if (isActivityUnavailable()) return;
@@ -896,7 +903,7 @@ public class HomeActivity extends BaseActivity {
         int select = sites.indexOf(ApiConfig.get().getHomeSourceBean());
         if (select < 0 || select >= sites.size()) select = 0;
         if (mSiteSwitchDialog == null) {
-            mSiteSwitchDialog = new SelectDialog<>(HomeActivity.this);
+            mSiteSwitchDialog = new SelectDialog<>(HomeActivity.this, R.layout.dialog_site_select);
             TvRecyclerView tvRecyclerView = mSiteSwitchDialog.findViewById(R.id.list);
             // 根据 sites 数量动态计算列数
             int spanCount = (int) Math.floor(sites.size() / 20.0);
@@ -906,11 +913,31 @@ public class HomeActivity extends BaseActivity {
             ConstraintLayout cl_root = mSiteSwitchDialog.findViewById(R.id.cl_root);
             ViewGroup.LayoutParams clp = cl_root.getLayoutParams();
             clp.width = AutoSizeUtils.mm2px(mSiteSwitchDialog.getContext(), 380 + 200 * spanCount);
-            mSiteSwitchDialog.setTip("请选择首页数据源");
+            // 编辑态下点当前选中项也要走回调，否则当前首页站永远点不到
+            mSiteSwitchDialog.setNotifyOnSameSelect(true);
+            mSiteSwitchDialog.findViewById(R.id.btnSpeed).setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    startSiteSpeedTest();
+                }
+            });
+            mSiteSwitchDialog.findViewById(R.id.btnEdit).setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    onSiteEditClicked();
+                }
+            });
         }
+        mSiteSwitchDialog.setTip(siteEditMode ? "按 OK 隐藏该站点，按返回退出" : "请选择首页数据源");
+        TextView editBtn = mSiteSwitchDialog.findViewById(R.id.btnEdit);
+        if (editBtn != null) editBtn.setText(siteEditMode ? "恢复全部" : "编辑");
         mSiteSwitchDialog.setAdapter(new SelectDialogAdapter.SelectDialogInterface<SourceBean>() {
             @Override
             public void click(SourceBean value, int pos) {
+                if (siteEditMode) {
+                    confirmHideSite(value);
+                    return;
+                }
                 dismissSiteSwitchDialog();
                 previousHomeSource = ApiConfig.get().getHomeSourceBean();
                 ApiConfig.get().setSourceBean(value);
@@ -918,7 +945,11 @@ public class HomeActivity extends BaseActivity {
             }
             @Override
             public String getDisplay(SourceBean val) {
-                return val.getName();
+                String name = val.getName();
+                int ms = val.getSpeedMs();
+                if (ms == SiteSpeedTester.FAIL) return name + "   失败";
+                if (ms >= 0) return name + "   " + ms + "ms";
+                return name;
             }
         }, new DiffUtil.ItemCallback<SourceBean>() {
             @Override
@@ -932,6 +963,105 @@ public class HomeActivity extends BaseActivity {
         }, sites, select);
         if (!mSiteSwitchDialog.isShowing())
             mSiteSwitchDialog.show();
+    }
+
+    /** 对当前可见站点并发测速，完成后按延迟重排并保存顺序 */
+    private void startSiteSpeedTest() {
+        if (mSiteSwitchDialog == null || siteSpeedTesting) return;
+        siteSpeedTesting = true;
+        mSiteSwitchDialog.setTip("测速中…");
+        final List<SourceBean> sites = new ArrayList<>(ApiConfig.get().getSwitchSourceBeanList());
+        for (SourceBean site : sites) site.setSpeedMs(-1);
+        SiteSpeedTester.test(sites, new SiteSpeedTester.Listener() {
+            @Override
+            public void onSiteResult(SourceBean site, int ms) {
+                site.setSpeedMs(ms);
+            }
+
+            @Override
+            public void onFinish() {
+                siteSpeedTesting = false;
+                sortSitesBySpeed(sites);
+                if (isActivityUnavailable()) return;
+                if (mSiteSwitchDialog != null && mSiteSwitchDialog.isShowing()) {
+                    dismissSiteSwitchDialog();
+                    showSiteSwitch();
+                }
+            }
+        });
+    }
+
+    /** 快的排前面；测速失败的一律排在所有成功站之后，失败站之间的相对顺序保持原样 */
+    private void sortSitesBySpeed(List<SourceBean> sites) {
+        List<SourceBean> ok = new ArrayList<>();
+        List<SourceBean> fail = new ArrayList<>();
+        for (SourceBean site : sites) {
+            if (site.getSpeedMs() >= 0) ok.add(site);
+            else fail.add(site);
+        }
+        Collections.sort(ok, new Comparator<SourceBean>() {
+            @Override
+            public int compare(SourceBean a, SourceBean b) {
+                return a.getSpeedMs() - b.getSpeedMs();
+            }
+        });
+        List<SourceBean> ordered = new ArrayList<>(ok);
+        ordered.addAll(fail);
+        ApiConfig.get().saveSiteOrder(ordered);
+    }
+
+    /** 编辑态：第一次点进入隐藏模式，再点一次恢复全部隐藏站点 */
+    private void onSiteEditClicked() {
+        if (mSiteSwitchDialog == null) return;
+        if (!siteEditMode) {
+            siteEditMode = true;
+            mSiteSwitchDialog.setTip("按 OK 隐藏该站点，按返回退出");
+            TextView editBtn = mSiteSwitchDialog.findViewById(R.id.btnEdit);
+            if (editBtn != null) editBtn.setText("恢复全部");
+            return;
+        }
+        ApiConfig.get().restoreHiddenSites();
+        siteEditMode = false;
+        dismissSiteSwitchDialog();
+        showSiteSwitch();
+        Toast.makeText(this, "已恢复隐藏的站点", Toast.LENGTH_SHORT).show();
+    }
+
+    private void confirmHideSite(final SourceBean site) {
+        if (site == null) return;
+        if (ApiConfig.get().getSwitchSourceBeanList().size() <= 1) {
+            Toast.makeText(this, "至少保留一个数据源", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        new TipDialog(this, "隐藏「" + site.getName() + "」？\n隐藏后可点“恢复全部”找回", "取消", "隐藏", new TipDialog.OnListener() {
+            @Override
+            public void left() {
+            }
+
+            @Override
+            public void right() {
+                hideSiteAndRefresh(site);
+            }
+
+            @Override
+            public void cancel() {
+            }
+        }).show();
+    }
+
+    private void hideSiteAndRefresh(SourceBean site) {
+        boolean wasHome = site.getKey().equals(ApiConfig.get().getHomeSourceBean().getKey());
+        ApiConfig.get().hideSite(site);
+        if (wasHome) {
+            List<SourceBean> left = ApiConfig.get().getSwitchSourceBeanList();
+            if (!left.isEmpty()) {
+                ApiConfig.get().setSourceBean(left.get(0));
+                refreshHome(false);
+            }
+        }
+        siteEditMode = false;
+        dismissSiteSwitchDialog();
+        showSiteSwitch();
     }
 
     private void refreshHome()
@@ -1005,6 +1135,7 @@ public class HomeActivity extends BaseActivity {
     }
 
     private void dismissSiteSwitchDialog() {
+        siteEditMode = false;
         if (mSiteSwitchDialog != null) {
             if (mSiteSwitchDialog.isShowing()) {
                 mSiteSwitchDialog.dismiss();

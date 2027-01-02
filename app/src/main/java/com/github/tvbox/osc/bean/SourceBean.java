@@ -19,6 +19,15 @@ public class SourceBean {
     private int timeout; // 站点播放信息获取超时，单位秒
     private String clickSelector; // 需要点击播放的嗅探站点selector   ddrk.me;#id
     private String style; // 展示风格
+    private int speedMs = -1; // 测速结果，-1 表示未测或不支持，-2 表示测速失败
+
+    public int getSpeedMs() {
+        return speedMs;
+    }
+
+    public void setSpeedMs(int speedMs) {
+        this.speedMs = speedMs;
+    }
 
     private String safeString(String value) {
         return value == null ? "" : value;

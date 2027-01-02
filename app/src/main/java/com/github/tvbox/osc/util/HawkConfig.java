@@ -15,6 +15,10 @@ public class HawkConfig {
     public static final String LIVE_API_HISTORY = "live_api_history";
     public static final String EPG_HISTORY = "epg_history";
     public static final String HOME_API = "home_api";
+    /** 站点列表本地顺序（存 key，数组里没有的站按配置顺序追加在后面） */
+    public static final String SITE_ORDER_KEYS = "site_order_keys";
+    /** 本地隐藏的站点（存 key，配置里还有也不再显示） */
+    public static final String SITE_HIDDEN_KEYS = "site_hidden_keys";
     public static final String DEFAULT_PARSE = "parse_default";
     public static final String DEBUG_OPEN = "debug_open";
     public static final String PARSE_WEBVIEW = "parse_webview"; // true 系统 false xwalk

@@ -796,6 +796,11 @@ public class ApiConfig {
             else
                 setSourceBean(sh);
         }
+        // 上次被本地隐藏的首页站不能再当首页：回退到第一个可见站
+        if (mHomeSource != null && getHiddenSiteKeys().contains(mHomeSource.getKey())) {
+            List<SourceBean> visible = getSwitchSourceBeanList();
+            if (!visible.isEmpty()) setSourceBean(visible.get(0));
+        }
         // 需要使用vip解析的flag
         vipParseFlags = DefaultConfig.safeJsonStringList(infoJson, "flags");
         // 解析地址
@@ -1704,12 +1709,75 @@ public class ApiConfig {
     public List<SourceBean> getSourceBeanList() {
         return new ArrayList<>(sourceBeanList.values());
     }
+
+    /**
+     * 首页数据源列表：配置顺序 + 本地顺序（测速排序结果）+ 本地隐藏。
+     * 顺序表里没有的站按配置顺序追加在后面，所以配置新增站点不需要清顺序。
+     */
     public List<SourceBean> getSwitchSourceBeanList() {
+        List<SourceBean> all = new ArrayList<>(sourceBeanList.values());
+        List<String> hidden = getHiddenSiteKeys();
+        List<String> order = getSiteOrderKeys();
         List<SourceBean> filteredList = new ArrayList<>();
-        for (SourceBean bean : sourceBeanList.values()) {
-            filteredList.add(bean);
+        if (!order.isEmpty()) {
+            for (String key : order) {
+                SourceBean bean = sourceBeanList.get(key);
+                if (bean == null) continue;
+                if (hidden.contains(key)) continue;
+                if (!filteredList.contains(bean)) filteredList.add(bean);
+            }
+        }
+        for (SourceBean bean : all) {
+            if (hidden.contains(bean.getKey())) continue;
+            if (!filteredList.contains(bean)) filteredList.add(bean);
         }
         return filteredList;
+    }
+
+    /** 本地保存的站点顺序（key 列表） */
+    public List<String> getSiteOrderKeys() {
+        ArrayList<String> keys = Hawk.get(HawkConfig.SITE_ORDER_KEYS, new ArrayList<String>());
+        return keys == null ? new ArrayList<String>() : new ArrayList<>(keys);
+    }
+
+    public void saveSiteOrder(List<SourceBean> orderedSites) {
+        ArrayList<String> keys = new ArrayList<>();
+        if (orderedSites != null) {
+            for (SourceBean bean : orderedSites) {
+                if (bean == null) continue;
+                keys.add(bean.getKey());
+            }
+        }
+        Hawk.put(HawkConfig.SITE_ORDER_KEYS, keys);
+    }
+
+    /** 本地隐藏的站点 key */
+    public List<String> getHiddenSiteKeys() {
+        ArrayList<String> keys = Hawk.get(HawkConfig.SITE_HIDDEN_KEYS, new ArrayList<String>());
+        return keys == null ? new ArrayList<String>() : new ArrayList<>(keys);
+    }
+
+    public void saveHiddenSiteKeys(List<String> keys) {
+        ArrayList<String> save = new ArrayList<>();
+        if (keys != null) save.addAll(keys);
+        Hawk.put(HawkConfig.SITE_HIDDEN_KEYS, save);
+    }
+
+    public void hideSite(SourceBean bean) {
+        if (bean == null) return;
+        List<String> hidden = getHiddenSiteKeys();
+        if (!hidden.contains(bean.getKey())) {
+            hidden.add(bean.getKey());
+            saveHiddenSiteKeys(hidden);
+        }
+    }
+
+    public void restoreHiddenSites() {
+        saveHiddenSiteKeys(new ArrayList<String>());
+    }
+
+    public void restoreDefaultSiteOrder() {
+        Hawk.put(HawkConfig.SITE_ORDER_KEYS, new ArrayList<String>());
     }
 
     private List<SourceBean> searchSourceBeanList;
