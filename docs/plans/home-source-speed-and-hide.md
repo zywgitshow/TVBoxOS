@@ -43,6 +43,13 @@
 - 至少保留一个可见站，隐藏最后一个时提示「至少保留一个数据源」，避免列表为空后无法恢复。
 - `SelectDialog` / `SelectDialogAdapter` 增加 `setNotifyOnSameSelect`：编辑态下点**当前选中项**也要回调，否则当前首页站永远点不到。默认关闭，不影响其它弹窗。
 
+### 3.4 两个入口共用一个组件
+
+首页站源有两个入口，各自维护一份列表代码：首页菜单键（`HomeActivity.showSiteSwitch`）和设置页「首页站源」（`ModelSettingFragment` 的 `llHomeApi`）。第一版只改了前者，从设置页进入看不到测速按钮。
+
+现抽出 `com.github.tvbox.osc.ui.dialog.SiteSelectDialog`，两个入口共用：选站、测速排序、隐藏/恢复全部全部收敛在这个类里；调用方只实现 `Callback.onSiteSelected`（自己 `setSourceBean` 以便先记录旧站）和 `Callback.onHomeSourceForceChanged`（当前站被隐藏后刷新界面）。
+
+
 ## 4. 待做（第二部分）
 
 首页兜底自动换站：`loadHomeSort` 失败/超时后按 `getSwitchSourceBeanList()` 顺序试下一个，最多 3 个，封顶约 6 秒；切换不写回 `HawkConfig.HOME_API`。
@@ -51,3 +58,4 @@
 
 - 本机无 Android SDK / javac：仅做 javalang 语法解析、XML 解析、资源引用交叉校验（新增 id / layout / drawable / dimen / string 全部命中）。
 - 编译、真机行为由 CI 构建 + 用户实机确认。
+- 逐轮冒烟 + 回归结果见 `docs/tests/2027-01-02-site-select-dialog.md`（该轮查出并修复：测速并发无限制、jar 站误标失败、隐藏确认框不关闭、测速回调宿主已销毁）。
