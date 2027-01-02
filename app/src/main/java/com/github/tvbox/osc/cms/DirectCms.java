@@ -59,6 +59,13 @@ public class DirectCms extends Spider {
 
     private static final String CACHE_PREFIX = "dcms_cls_";
 
+    /** 首屏两个并发请求的等待上限：分类全表优先，封面列表拿不到就退化成无图推荐位 */
+    private static final long HOME_LIST_TIMEOUT = 3000L;
+    private static final long HOME_VIDEO_TIMEOUT = 2500L;
+
+    /** 首屏并发池：ac=list 与 ac=videolist 同时发，耗时取两者较慢的那个 */
+    private static final ExecutorService HOME_POOL = Executors.newFixedThreadPool(2);
+
     /** 后台精修线程：全局单线程，绝不参与首屏 */
     private static final ExecutorService REFINE_POOL = Executors.newSingleThreadExecutor();
     private static final Set<String> REFINING = Collections.synchronizedSet(new HashSet<String>());
@@ -93,16 +100,36 @@ public class DirectCms extends Spider {
     public String homeContent(boolean filter) {
         JSONObject root = new JSONObject();
         try {
-            // 首屏只发一个请求：ac=list 同时拿分类全表和最新列表。
-            // 采样、分类探测这些重活一律放到后台，绝不参与首屏，否则首页会慢到转圈。
-            JSONObject obj = null;
+            // 首屏并发两个请求：ac=list 拿分类全表，ac=videolist 拿带封面的最新列表。
+            // 多数 CMS 的 ac=list 不返回 vod_pic，只用它首页推荐位永远是文字占位块；
+            // 两个请求同时发，耗时取较慢的那个，不串行叠加。
+            Future<String> listFuture = null;
+            Future<String> videoFuture = null;
             try {
-                obj = parseObject(request("list", null, null, null, null, null));
+                listFuture = HOME_POOL.submit(new Callable<String>() {
+                    @Override
+                    public String call() throws Exception {
+                        return request("list", null, null, null, null, null);
+                    }
+                });
+                videoFuture = HOME_POOL.submit(new Callable<String>() {
+                    @Override
+                    public String call() throws Exception {
+                        return request(AC_VIDEOLIST, null, "1", null, null, null);
+                    }
+                });
             } catch (Throwable ignored) {
             }
+            JSONObject obj = parseObject(await(listFuture, HOME_LIST_TIMEOUT));
             JSONArray classArray = obj == null ? null : obj.optJSONArray("class");
-            JSONArray latest = obj == null ? null : obj.optJSONArray("list");
-            if (latest == null) latest = new JSONArray();
+            JSONArray latest;
+            if (hasCover(obj == null ? null : obj.optJSONArray("list"))) {
+                // 这一站的 ac=list 自带封面，不必再等 videolist，首屏只吃一个往返
+                latest = obj.optJSONArray("list");
+            } else {
+                JSONObject videoObj = parseObject(await(videoFuture, HOME_VIDEO_TIMEOUT));
+                latest = latestOf(obj, videoObj);
+            }
             JSONArray cls = new JSONArray();
             for (JSONObject one : firstPaintClasses(classArray, latest)) cls.put(one);
             root.put("class", cls);
@@ -113,6 +140,35 @@ public class DirectCms extends Spider {
             e.printStackTrace();
         }
         return root.toString();
+    }
+
+    /** 等并发请求的结果：超时立刻放弃，绝不让它拖住首屏 */
+    private String await(Future<String> future, long timeoutMs) {
+        if (future == null) return "";
+        try {
+            return future.get(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (Throwable e) {
+            future.cancel(true);
+            return "";
+        }
+    }
+
+    /** 列表里是否已经有封面字段（部分 CMS 的 ac=list 会返回 vod_pic，这种站不用再等第二个请求） */
+    private boolean hasCover(JSONArray list) {
+        if (list == null || list.length() == 0) return false;
+        for (int i = 0; i < list.length() && i < 8; i++) {
+            JSONObject one = list.optJSONObject(i);
+            if (one != null && !TextUtils.isEmpty(one.optString("vod_pic"))) return true;
+        }
+        return false;
+    }
+
+    /** 推荐位列表：优先用 ac=videolist 的结果（带封面），它没回来再用 ac=list 的 */
+    private JSONArray latestOf(JSONObject listObj, JSONObject videoObj) {
+        JSONArray fromVideo = videoObj == null ? null : videoObj.optJSONArray("list");
+        if (fromVideo != null && fromVideo.length() > 0) return fromVideo;
+        JSONArray fromList = listObj == null ? null : listObj.optJSONArray("list");
+        return fromList == null ? new JSONArray() : fromList;
     }
 
     /**
