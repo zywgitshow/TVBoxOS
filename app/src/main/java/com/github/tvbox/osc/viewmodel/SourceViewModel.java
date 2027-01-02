@@ -485,7 +485,8 @@ public class SourceViewModel extends ViewModel {
             listResult.postValue(null);
             return;
         }
-        SourceBean homeSourceBean = ApiConfig.get().getHomeSourceBean();
+        // 用运行时站：首页兜底切过站时，分类列表必须和首页的站一致
+        SourceBean homeSourceBean = ApiConfig.get().getRuntimeHomeSource();
         int type = homeSourceBean.getType();
         if (type == 3) {
             spThreadPool.execute(new Runnable() {

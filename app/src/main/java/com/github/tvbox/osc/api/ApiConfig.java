@@ -801,6 +801,10 @@ public class ApiConfig {
             List<SourceBean> visible = getSwitchSourceBeanList();
             if (!visible.isEmpty()) setSourceBean(visible.get(0));
         }
+        // 配置换了以后旧的兜底站可能已经不存在
+        if (runtimeHomeSource != null && !sourceBeanList.containsKey(runtimeHomeSource.getKey())) {
+            runtimeHomeSource = null;
+        }
         // 需要使用vip解析的flag
         vipParseFlags = DefaultConfig.safeJsonStringList(infoJson, "flags");
         // 解析地址
@@ -1804,6 +1808,27 @@ public class ApiConfig {
 
     public SourceBean getHomeSourceBean() {
         return mHomeSource == null ? emptyHome : mHomeSource;
+    }
+
+    /**
+     * 首页兜底自动切站后当前实际在用的站：只影响本次运行的数据请求（分类列表），
+     * 不写 Hawk，设置页显示的仍是配置里选的站。
+     */
+    private SourceBean runtimeHomeSource;
+
+    public void setRuntimeHomeSource(SourceBean bean) {
+        runtimeHomeSource = bean;
+    }
+
+    public void clearRuntimeHomeSource() {
+        runtimeHomeSource = null;
+    }
+
+    public SourceBean getRuntimeHomeSource() {
+        if (runtimeHomeSource != null && sourceBeanList.containsKey(runtimeHomeSource.getKey())) {
+            return runtimeHomeSource;
+        }
+        return getHomeSourceBean();
     }
 
     public List<LiveChannelGroup> getChannelGroupList() {

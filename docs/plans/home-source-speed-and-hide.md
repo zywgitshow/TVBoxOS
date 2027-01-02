@@ -1,6 +1,6 @@
 # 首页数据源：测速排序、隐藏失效站、加载兜底切换
 
-状态：第一部分（测速 / 排序 / 隐藏）已实现，待验证；第二部分（首页 2 秒自动换站）未开始。
+状态：第一部分（测速 / 排序 / 隐藏）与第二部分（首页无结果自动换站）均已实现。
 
 ## 1. 问题
 
@@ -17,7 +17,7 @@
 | “删除”的语义 | **本地隐藏**（配置在远程，App 无权改）。带二次确认，并提供“恢复全部”入口 |
 | 测速口径 | 每个站测 `?ac=list` 的完整往返耗时（不是首字节），全部站并发，单站 2 秒超时 |
 | 入口 | “请选择首页数据源”弹窗顶部两个按钮：`测速` / `编辑` |
-| 首页兜底（待做） | 异常立即切下一个；2 秒没结果也切；最多试 3 个；**不写回 Hawk**，只在本次运行内记住 |
+| 首页兜底 | 异常立即切下一个；2 秒没结果也切；最多试 3 个；**不写回 Hawk**，只在本次运行内记住 |
 
 ## 3. 第一部分实施（本次）
 
@@ -50,12 +50,21 @@
 现抽出 `com.github.tvbox.osc.ui.dialog.SiteSelectDialog`，两个入口共用：选站、测速排序、隐藏/恢复全部全部收敛在这个类里；调用方只实现 `Callback.onSiteSelected`（自己 `setSourceBean` 以便先记录旧站）和 `Callback.onHomeSourceForceChanged`（当前站被隐藏后刷新界面）。
 
 
-## 4. 待做（第二部分）
+## 4. 第二部分实施（首页无结果自动换站）
 
-首页兜底自动换站：`loadHomeSort` 失败/超时后按 `getSwitchSourceBeanList()` 顺序试下一个，最多 3 个，封顶约 6 秒；切换不写回 `HawkConfig.HOME_API`。
+- `HomeActivity`：`loadHomeSort()` 拆出 `loadHomeSortFor(SourceBean, boolean)`，每次加载同时挂 2 秒兜底（`homeSortFallback`）与 6 秒总超时。
+- 失败判定：分类结果为空（`classes == null` 或 `sortList` 为空）→ 立即切；2 秒计时器到点 → 也切。
+- `switchToNextHomeSource(key)`：按 `getSwitchSourceBeanList()` 往后取一个，跳过隐藏站、不回头；首发算第 1 个，最多试 3 个，到上限或已到末尾则 `finishHomeSortGivingUp()`。
+- `finishHomeSortGivingUp()`：收起 loading；首屏仍空则挂推荐位，避免纯空白。
+- 运行站存 `ApiConfig.runtimeHomeSource`（`setRuntimeHomeSource` / `clearRuntimeHomeSource` / `getRuntimeHomeSource`），不写 Hawk；配置重建时该站不存在则自动失效。
+- `SourceViewModel.getList()` 改用 `getRuntimeHomeSource()`，保证首页切到哪站、分类列表就查哪站。
+- 起始站：`loadHomeSort()` 用 `getRuntimeHomeSource()`；用户手动选站、兜底放弃时清运行时站回到配置站。
+- 过期结果：`sourceKey` 与当前 `loadingSourceKey` 不一致直接丢弃，不再用 `showSuccess` 收 loading（改由 2 秒兜底推进）。
 
 ## 5. 验证状态
 
 - 本机无 Android SDK / javac：仅做 javalang 语法解析、XML 解析、资源引用交叉校验（新增 id / layout / drawable / dimen / string 全部命中）。
 - 编译、真机行为由 CI 构建 + 用户实机确认。
-- 逐轮冒烟 + 回归结果见 `docs/tests/2027-01-02-site-select-dialog.md`（该轮查出并修复：测速并发无限制、jar 站误标失败、隐藏确认框不关闭、测速回调宿主已销毁）。
+- 逐轮冒烟 + 回归结果：
+  - `docs/tests/2027-01-02-site-select-dialog.md`（测速并发无限制、jar 站误标失败、隐藏确认框不关闭、测速回调宿主已销毁）
+  - `docs/tests/2027-01-02-home-fallback.md`（首页兜底换站 13 条决策用例）

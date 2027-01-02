@@ -96,6 +96,22 @@ public class HomeActivity extends BaseActivity {
     private String loadingSourceKey;
     private String previousHomeName;
     private SourceBean previousHomeSource;
+
+    /** 首页出不了结果（异常或 2 秒没数据）时，多久切下一个站 */
+    private static final long HOME_FALLBACK_DELAY = 2000L;
+    /** 一次刷新最多试几个站（含第一个） */
+    private static final int HOME_FALLBACK_MAX_TRIES = 3;
+    /** 本次刷新已经发起过几个站的请求 */
+    private int homeTriedCount = 0;
+    /** 2 秒还没结果就换下一个站，不等 6 秒总超时 */
+    private final Runnable homeSortFallback = new Runnable() {
+        @Override
+        public void run() {
+            if (loadingSourceKey == null) return;
+            LOG.i("echo--homeSort-fallback-2s--" + loadingSourceKey);
+            switchToNextHomeSource(loadingSourceKey);
+        }
+    };
     private boolean homeSortLoading = false;
     private boolean refreshHomeRec = false;
     private final Handler mHandler = new Handler();
@@ -326,21 +342,27 @@ public class HomeActivity extends BaseActivity {
                     return;
                 }
                 if (absXml != null && absXml.sourceKey != null && loadingSourceKey != null && !loadingSourceKey.equals(absXml.sourceKey)) {
-                    // 结果属于上一次请求：数据丢掉，但这次的 loading 必须收掉，否则页面会一直转圈
-                    mHandler.removeCallbacks(homeSortTimeout);
-                    homeSortLoading = false;
-                    loadingSourceKey = null;
-                    showSuccess();
+                    // 结果属于上一次请求：丢掉即可，当前站在等，由 2 秒兜底或它的回调收尾
                     return;
                 }
-                SourceBean home = ApiConfig.get().getHomeSourceBean();
+                boolean empty = absXml == null
+                        || absXml.classes == null
+                        || absXml.classes.sortList == null
+                        || absXml.classes.sortList.isEmpty();
+                if (empty) {
+                    // 这个站没给出可用内容：立刻换下一个，不再让用户干等
+                    switchToNextHomeSource(loadingSourceKey);
+                    return;
+                }
+                mHandler.removeCallbacks(homeSortFallback);
+                SourceBean home = homeSourceForRender();
                 showSuccess();
                 clearHomePages();
                 List<MovieSort.SortData> newSortData;
                 if (absXml != null && absXml.classes != null && absXml.classes.sortList != null) {
-                    newSortData = DefaultConfig.adjustSort(ApiConfig.get().getHomeSourceBean().getKey(), absXml.classes.sortList, true);
+                    newSortData = DefaultConfig.adjustSort(home == null ? "" : home.getKey(), absXml.classes.sortList, true);
                 } else {
-                    newSortData = DefaultConfig.adjustSort(ApiConfig.get().getHomeSourceBean().getKey(), new ArrayList<>(), true);
+                    newSortData = DefaultConfig.adjustSort(home == null ? "" : home.getKey(), new ArrayList<>(), true);
                 }
                 updateSortData(newSortData);
                 initViewPager(absXml);
@@ -527,7 +549,19 @@ public class HomeActivity extends BaseActivity {
     }
 
     private void loadHomeSort(boolean keepCurrentContent) {
-        SourceBean home = ApiConfig.get().getHomeSourceBean();
+        // 兜底计数归零；起始站优先用本次运行内自动切到的那个，否则用配置里的首页站
+        homeTriedCount = 0;
+        mHandler.removeCallbacks(homeSortFallback);
+        loadHomeSortFor(homeStartSource(), keepCurrentContent);
+    }
+
+    /** 起始站：自动切站成功后沿用切到的站（存在 ApiConfig 里），直到用户手动选站或兜底放弃 */
+    private SourceBean homeStartSource() {
+        return ApiConfig.get().getRuntimeHomeSource();
+    }
+
+    /** 按指定站加载首页分类；自动兜底切站时也走这里 */
+    private void loadHomeSortFor(SourceBean home, boolean keepCurrentContent) {
         homeSortLoading = keepCurrentContent;
         if (keepCurrentContent && home != null && home.getName() != null && !home.getName().isEmpty()) {
             previousHomeName = tvName.getText() == null ? null : tvName.getText().toString();
@@ -547,8 +581,62 @@ public class HomeActivity extends BaseActivity {
             showLoading(siteName == null || siteName.isEmpty() ? null : "正在加载 " + siteName + " …");
         }
         mHandler.removeCallbacks(homeSortTimeout);
+        mHandler.removeCallbacks(homeSortFallback);
         mHandler.postDelayed(homeSortTimeout, HOME_SORT_TIMEOUT);
+        mHandler.postDelayed(homeSortFallback, HOME_FALLBACK_DELAY);
         sourceViewModel.getSort(loadingSourceKey);
+    }
+
+    /** 渲染用哪一站：自动切过站时是切过去的那一站，不是配置里的首页站 */
+    private SourceBean homeSourceForRender() {
+        SourceBean site = loadingSourceKey == null ? null : ApiConfig.get().getSource(loadingSourceKey);
+        return site == null ? ApiConfig.get().getHomeSourceBean() : site;
+    }
+
+    /**
+     * 当前站没出结果（异常、空分类或 2 秒超时）：按可见站顺序切下一个继续加载。
+     * 最多试 HOME_FALLBACK_MAX_TRIES 个站，都不行就收起 loading 回到配置站名。
+     * 切站不写 HawkConfig.HOME_API，只影响本次展示。
+     */
+    private void switchToNextHomeSource(String failedKey) {
+        if (failedKey == null) return;
+        if (loadingSourceKey != null && !failedKey.equals(loadingSourceKey)) return;
+        mHandler.removeCallbacks(homeSortFallback);
+        mHandler.removeCallbacks(homeSortTimeout);
+        List<SourceBean> visible = ApiConfig.get().getSwitchSourceBeanList();
+        if (visible.isEmpty()) {
+            finishHomeSortGivingUp();
+            return;
+        }
+        int idx = -1;
+        for (int i = 0; i < visible.size(); i++) {
+            if (failedKey.equals(visible.get(i).getKey())) {
+                idx = i;
+                break;
+            }
+        }
+        int next = idx < 0 ? 0 : idx + 1;
+        homeTriedCount++;
+        if (homeTriedCount >= HOME_FALLBACK_MAX_TRIES || next >= visible.size()) {
+            LOG.i("echo--homeSort-give-up--tried-" + homeTriedCount);
+            finishHomeSortGivingUp();
+            return;
+        }
+        SourceBean target = visible.get(next);
+        ApiConfig.get().setRuntimeHomeSource(target);
+        LOG.i("echo--homeSort-switch--" + failedKey + "->" + target.getKey());
+        loadHomeSortFor(target, false);
+    }
+
+    /** 兜底试完仍不行：收起 loading；首屏还空着就把推荐位挂上，别给一块纯空白 */
+    private void finishHomeSortGivingUp() {
+        showSuccess();
+        cancelHomeSortLoading();
+        tvName.clearAnimation();
+        if (pageAdapter == null && sortAdapter.getData().isEmpty()) {
+            sortAdapter.setNewData(DefaultConfig.adjustSort(ApiConfig.get().getHomeSourceBean().getKey(), new ArrayList<>(), true));
+            initViewPager(null);
+        }
     }
 
     private void initViewPager(AbsSortXml absXml) {
@@ -889,6 +977,8 @@ public class HomeActivity extends BaseActivity {
             siteSelectDialog = new SiteSelectDialog(this, new SiteSelectDialog.Callback() {
                 @Override
                 public void onSiteSelected(SourceBean site) {
+                    // 用户手动选站：运行内记住的兜底站让位给新配置
+                    ApiConfig.get().clearRuntimeHomeSource();
                     // 先记下旧站，setSourceBean 之后就拿不到它了
                     previousHomeSource = ApiConfig.get().getHomeSourceBean();
                     ApiConfig.get().setSourceBean(site);
@@ -991,6 +1081,8 @@ public class HomeActivity extends BaseActivity {
     }
 
     private void cancelHomeSortLoading() {
+        mHandler.removeCallbacks(homeSortFallback);
+        ApiConfig.get().clearRuntimeHomeSource();
         homeSortLoading = false;
         loadingSourceKey = null;
         tvName.clearAnimation();
