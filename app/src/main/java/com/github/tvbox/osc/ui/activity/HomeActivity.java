@@ -98,7 +98,7 @@ public class HomeActivity extends BaseActivity {
     private SourceBean previousHomeSource;
 
     /** 首页出不了结果（异常或 2 秒没数据）时，多久切下一个站 */
-    private static final long HOME_FALLBACK_DELAY = 2000L;
+    private static final long HOME_FALLBACK_DELAY = 3500L;
     /** 一次刷新最多试几个站（含第一个） */
     private static final int HOME_FALLBACK_MAX_TRIES = 3;
     /** 本次刷新已经发起过几个站的请求 */

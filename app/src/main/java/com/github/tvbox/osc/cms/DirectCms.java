@@ -61,7 +61,7 @@ public class DirectCms extends Spider {
 
     /** 首屏两个并发请求的等待上限：分类全表优先，封面列表拿不到就退化成无图推荐位 */
     private static final long HOME_LIST_TIMEOUT = 3000L;
-    private static final long HOME_VIDEO_TIMEOUT = 2500L;
+    private static final long HOME_VIDEO_TIMEOUT = 3100L;
 
     /** 首屏并发池：ac=list 与 ac=videolist 同时发，耗时取两者较慢的那个 */
     private static final ExecutorService HOME_POOL = Executors.newFixedThreadPool(2);

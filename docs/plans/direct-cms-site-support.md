@@ -331,6 +331,6 @@ Run 8 装上后暴露三个问题，逐一定位并修掉。
 
 `homeContent` 原先只发 `?ac=list`，这个接口在多数 CMS 不返回 `vod_pic`，导致首页推荐位全是文字占位块（分类页走 `ac=videolist` 才有封面）。
 
-现改为并发两个请求：`ac=list` 拿分类（上限 3 秒）、`ac=videolist&pg=1` 拿带封面的列表（上限 2.5 秒）；若 `ac=list` 自带 `vod_pic` 则直接用它走单请求快路径；`videolist` 超时/为空时退回 `ac=list` 的列表。
+现改为并发两个请求：`ac=list` 拿分类（上限 3 秒）、`ac=videolist&pg=1` 拿带封面的列表（上限 3.1 秒），同时把首页自动切站时间从 2 秒放宽到 3.5 秒，保证 `list 3.0 < videolist 3.1 < 切站 3.5`；若 `ac=list` 自带 `vod_pic` 则直接用它走单请求快路径；`videolist` 超时/为空时退回 `ac=list` 的列表。
 
 这条推翻了此前「首屏只发一个请求」的口径，新的口径是「首屏最多两个并发请求，各自硬上限，有快路径」。测试记录见 `docs/tests/2027-01-02-home-cover.md`。
